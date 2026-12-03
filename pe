@@ -1,0 +1,201 @@
+# FluidAI AKS Helm deployment pipeline (DSO-1826)
+# Same pattern as pipelines/developers/pqc/deploy-pqc.yml:
+#   cicd repo (self) + app/chart repo as a resource + DCX-Devops templates-app-deploy
+#   Deploy stage (validate + package)  ->  Release stage(s) (kubelogin template + helm upgrade)
+#
+# Differences from PQC:
+#   - Chart lives in Data Engineering/fluidgpt-helm (resource repo), not in the cicd repo
+#   - Four environments, each a Release stage using a deployment job so the
+#     Azure DevOps Environment approvals apply (PROD: CR number in approval notes)
+#   - The chart .tgz is built once and the SAME package is promoted DEV->SIT->UAT->PROD
+#   - No --create-namespace (namespaces pre-created, least privilege)
+#   - --atomic so a failed upgrade rolls itself back
+#
+# Variable groups expected (names <<CONFIRM>>):
+#   fluidai-shared : ARM_SUBSCRIPTION_ID, ARM_TENANT_ID, solutionCicdUmi
+#   fluidai-<env>  : aksClusterResourceGroup, aksClusterName, fluidaiNamespace, keyVaultName
+
+trigger: none
+
+resources:
+  repositories:
+    - repository: fluidgpt
+      type: git
+      name: "Data Engineering/fluidgpt-helm"
+      ref: refs/heads/main                       # <<CONFIRM release branch>>
+
+    - repository: templates-app-deploy
+      type: git
+      name: "DCX-Devops/templates-app-deploy"
+      ref: main
+
+parameters:
+  - name: manualTrigger
+    type: boolean
+    default: false
+  - name: deployProd
+    displayName: 'Include PROD (only after Brendon''s manual first prod deploy)'
+    type: boolean
+    default: false
+  - name: environments
+    type: object
+    default:
+      - name: dev
+        stage: Release_DEV
+        dependsOn: Deploy
+        variableGroup: fluidai-dev
+        adoEnvironment: fluidai-dev
+      - name: sit
+        stage: Release_SIT
+        dependsOn: Release_DEV
+        variableGroup: fluidai-sit
+        adoEnvironment: fluidai-sit
+      - name: uat
+        stage: Release_UAT
+        dependsOn: Release_SIT
+        variableGroup: fluidai-uat
+        adoEnvironment: fluidai-uat
+      - name: prod
+        stage: Release_PROD
+        dependsOn: Release_UAT
+        variableGroup: fluidai-prod
+        adoEnvironment: fluidai-prod
+
+variables:
+  helmChartArtifact: HelmChart_fluidai
+  releaseName: fluidgpt
+  chartPath: $(Pipeline.Workspace)/fluidgpt-helm
+
+stages:
+# ---------------------------------------------------------------------------
+- stage: Deploy
+  displayName: Deploy - validate and package FluidAI chart
+  ${{ if eq(parameters.manualTrigger, true) }}:
+    trigger: manual
+  jobs:
+    - job: HelmPackage
+      displayName: "Lint, template and package FluidAI chart"
+      pool:
+        name: deploy-agent
+      steps:
+        - checkout: self
+          path: cicd
+          displayName: "Checkout CICD Repo"
+
+        - checkout: fluidgpt
+          path: fluidgpt-helm
+          displayName: "Checkout fluidgpt-helm Repo"
+
+        - bash: |
+            set -euo pipefail
+            mkdir -p rendered
+            for env in dev sit uat prod; do
+              f="$(chartPath)/values-${env}.yaml"
+              if [ ! -f "$f" ]; then
+                echo "##vso[task.logissue type=warning]values-${env}.yaml not found - skipping"
+                continue
+              fi
+              echo "=== ${env} ==="
+              helm lint "$(chartPath)" -f "$f"
+              helm template $(releaseName) "$(chartPath)" -f "$f" > "rendered/${env}.yaml"
+            done
+
+            fail=0
+            if grep -nE 'image:\s*\S+:latest' rendered/*.yaml; then
+              echo "##vso[task.logissue type=error]Images tagged :latest - pin explicit versions"
+              fail=1
+            fi
+            # DEV/SIT/UAT share one cluster: cluster-scoped objects cause release ownership conflicts
+            if grep -nE '^kind:\s*(StorageClass|ClusterRole|ClusterRoleBinding|Namespace|CustomResourceDefinition|PersistentVolume)\s*$' rendered/*.yaml; then
+              echo "##vso[task.logissue type=error]Cluster-scoped resources in chart - move to platform team or disable"
+              fail=1
+            fi
+            exit $fail
+          displayName: Helm Lint and Template FluidAI Chart
+
+        - bash: |
+            set -euo pipefail
+            helm package "$(chartPath)" --destination "$(Build.ArtifactStagingDirectory)/chart"
+            ls -l "$(Build.ArtifactStagingDirectory)/chart"
+            echo "Chart commit: $(git -C "$(chartPath)" rev-parse HEAD)"
+          displayName: Package Helm Chart
+
+        - publish: $(Build.ArtifactStagingDirectory)/chart
+          artifact: $(helmChartArtifact)
+          displayName: Publish Helm Chart Artifact
+
+# ---------------------------------------------------------------------------
+- ${{ each env in parameters.environments }}:
+  - ${{ if or(ne(env.name, 'prod'), eq(parameters.deployProd, true)) }}:
+    - stage: ${{ env.stage }}
+      dependsOn: ${{ env.dependsOn }}
+      displayName: Release ${{ upper(env.name) }}
+      variables:
+        - group: fluidai-shared
+        - group: ${{ env.variableGroup }}
+      jobs:
+        - deployment: HelmDeploy
+          displayName: "Deploy FluidAI to ${{ upper(env.name) }} using Helm"
+          environment: ${{ env.adoEnvironment }}       # approvals / checks configured here
+          pool:
+            name: deploy-agent
+          strategy:
+            runOnce:
+              deploy:
+                steps:
+                  - checkout: self
+                    path: cicd
+                    displayName: "Checkout CICD Repo"
+
+                  - checkout: fluidgpt
+                    path: fluidgpt-helm
+                    displayName: "Checkout fluidgpt-helm Repo (values + secret provider)"
+
+                  - template: Kubernetes/azAks/template-steps-azAks-CmdLine-umi-kubeLogin.yaml@templates-app-deploy
+                    parameters:
+                      aksSubscriptionId: $(ARM_SUBSCRIPTION_ID)
+                      aksResourceGroup: $(aksClusterResourceGroup)
+                      aksResourceName: $(aksClusterName)
+                      tenantID: $(ARM_TENANT_ID)
+                      umiClientID: $(solutionCicdUmi)
+                      useFederatedToken: true
+
+                  # INSTALLATION.md step 2 - Key Vault name secret (not sensitive), idempotent
+                  - bash: |
+                      kubectl create secret generic azure-key-vault-secret \
+                        --from-literal=keyVaultName=$(keyVaultName) \
+                        -n $(fluidaiNamespace) --dry-run=client -o yaml | kubectl apply -f -
+                    displayName: Create Key Vault Name Secret
+
+                  # INSTALLATION.md step 4.2 - SecretProviderClass
+                  - bash: kubectl apply -n $(fluidaiNamespace) -f $(chartPath)/secret_provider-${{ env.name }}.yml
+                    displayName: Apply SecretProviderClass
+
+                  - bash: helm history $(releaseName) -n $(fluidaiNamespace) --max 5 || true
+                    displayName: Helm History (before)
+
+                  - bash: |
+                      set -euo pipefail
+                      helm upgrade --install $(releaseName) "$(Pipeline.Workspace)/$(helmChartArtifact)/"*.tgz \
+                        --namespace $(fluidaiNamespace) \
+                        -f $(chartPath)/values-${{ env.name }}.yaml \
+                        --set fluidgptBackendGeneralCredentials.azureKeyVault.secretName=azure-key-vault-secret \
+                        --reset-values --atomic --wait --timeout 15m \
+                        --history-max 10 \
+                        --description "build $(Build.BuildNumber)"
+                    displayName: Helm Install FluidAI
+
+                  - bash: helm list -n $(fluidaiNamespace)
+                    displayName: Helm List Releases
+
+                  - bash: |
+                      kubectl rollout status deployment/fluid-gpt-engine -n $(fluidaiNamespace) --timeout=5m
+                      kubectl get pods -n $(fluidaiNamespace)
+                    displayName: Verify Deployment
+
+                  - bash: |
+                      echo "Recent namespace events:"
+                      kubectl get events -n $(fluidaiNamespace) --sort-by=.metadata.creationTimestamp | tail -50
+                      kubectl logs deployment/fluid-gpt-engine -n $(fluidaiNamespace) --tail=50 || true
+                    displayName: Debug FluidAI
+                    condition: always()
