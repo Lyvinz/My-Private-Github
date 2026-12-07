@@ -1,23 +1,191 @@
-=IF(H2="","",IF(M2<>"",IF(M2>H2,(M2-H2)&" days overdue when remediated","Remediated within SLA"),IF(TODAY()>H2,(TODAY()-H2)&" days overdue",IF(TODAY()<H2,(H2-TODAY())&" days remaining","Due today"))))
+trigger: none
 
-=IF(D2="Critical",G2+30,IF(D2="High",G2+60,IF(D2="Medium",G2+120,"")))
+resources:
+  repositories:
+  - repository: templates-app-deploy
+    type: git
+    name: 'DCX-Devops/templates-app-deploy'
+    ref: main
+  - repository: fluidgpt
+    type: git
+    name: 'Data Engineering/fluidgpt-helm'
+    ref: refs/heads/main
 
+parameters:
+- name: targetEnv
+  type: string
+  values:
+    - dev
+    - sit
+    - uat
+    - prod
 
-=IF(H2="","CHECK",IF(TODAY()>H2,"BREACHED",IF(H2-TODAY()<=14,"AT RISK","WITHIN SLA")))
+- name: helmChartTargetVersion
+  type: string
+  values:
+    - 0.1.0
 
-=IF(I2-H2>0,(I2-H2)&" days over SLA",IF(I2-H2<0,ABS(I2-H2)&" days before SLA","On SLA deadline"))
+- name: publishChart
+  type: boolean
+  default: false
 
-=IF(H2="","",IF(AND(M2<>"",ISNUMBER(M2)),IF(M2>H2,(M2-H2)&" days overdue when remediated","Remediated within SLA"),IF(TODAY()>H2,(TODAY()-H2)&" days overdue",IF(TODAY()<H2,(H2-TODAY())&" days remaining","Due today"))))
+- name: region
+  type: string
+  default: cac
+  values:
+    - cac
+    - cae
 
+variables:
+- ${{ if eq(parameters.targetEnv, 'prod') }}:
+  - group: fluidai-${{ parameters.targetEnv }}-${{ parameters.region }}
+  - group: fluidai-shared-prod
+- ${{ else }}:
+  - group: fluidai-${{ parameters.targetEnv }}
+  - group: fluidai-shared
+- name: fluidaiHelmChartName
+  value: new-chart
+- name: fluidaiReleaseName
+  value: fluidgpt
+- name: chartPath
+  value: $(Pipeline.Workspace)/fluidgpt-helm
 
-=IF(I2="","",IF(TODAY()>I2,(TODAY()-I2)&" days overdue",IF(TODAY()<I2,(I2-TODAY())&" days remaining","Due today")))
+stages:
+- ${{ if eq(parameters.publishChart, true) }}:
+  - stage: 'Publish_Chart'
+    jobs:
+    - job: 'Package_And_Push'
+      displayName: 'Lint, Template and Push FluidAI Chart ${{ parameters.helmChartTargetVersion }}'
+      pool:
+        name: nonp-dat-self-hosted-platform-shared
+      steps:
+      - checkout: fluidgpt
+        path: fluidgpt-helm
+        displayName: 'Checkout fluidgpt-helm Repo'
 
-=IF(I2="","CHECK",IF(TODAY()>I2,"BREACHED",IF(I2-TODAY()<=14,"AT RISK","WITHIN SLA")))
+      - bash: |
+          set -euo pipefail
+          chartVersion=$(awk '/^version:/{gsub(/"/,"",$2); print $2; exit}' "$(chartPath)/Chart.yaml")
+          if [ "$chartVersion" != "${{ parameters.helmChartTargetVersion }}" ]; then
+            echo "##vso[task.logissue type=error]Chart.yaml version is $chartVersion but helmChartTargetVersion is ${{ parameters.helmChartTargetVersion }}"
+            exit 1
+          fi
 
-div(
-    sub(
-        ticks(formatDateTime(items('Apply_to_each')?['SLADeadline'],'yyyy-MM-dd')),
-        ticks(formatDateTime(utcNow(),'yyyy-MM-dd'))
-    ),
-    864000000000
-)
+          mkdir -p rendered
+          for env in dev sit uat prod; do
+            f="$(chartPath)/values-${env}.yaml"
+            [ -f "$f" ] || { echo "##vso[task.logissue type=warning]values-${env}.yaml not found - skipping"; continue; }
+            helm lint "$(chartPath)" -f "$f"
+            helm template $(fluidaiReleaseName) "$(chartPath)" -f "$f" > "rendered/${env}.yaml"
+          done
+
+          fail=0
+          bad=$(grep -hE '^[[:space:]]*-?[[:space:]]*image:' rendered/*.yaml \
+                  | sed -E 's/^[[:space:]]*-?[[:space:]]*image:[[:space:]]*//' | tr -d "\"'" \
+                  | awk -F/ '{ last=$NF; if (last !~ /[:@]/ || last ~ /:latest$/ || last ~ /:$/) print $0 }' \
+                  | sort -u || true)
+          if [ -n "$bad" ]; then
+            echo "$bad"
+            echo "##vso[task.logissue type=error]Images are untagged or use latest - pin explicit versions in the values files"
+            fail=1
+          fi
+          if grep -nE '^kind:\s*(StorageClass|ClusterRole|ClusterRoleBinding|Namespace|CustomResourceDefinition|PersistentVolume)\s*$' rendered/*.yaml; then
+            echo "##vso[task.logissue type=error]Cluster-scoped resources in chart - move to platform team or disable"
+            fail=1
+          fi
+          exit $fail
+        displayName: 'Helm Lint and Template'
+
+      - template: Kubernetes/Helm/template-steps-helm-CmdLine-acrLogin.yaml@templates-app-deploy
+        parameters:
+          authenticationMethod: 'Scope Map Token'
+          acrResourceName: $(acrName)
+          authUserId: $(apiAcrToken)
+          authSecret: $(apiAcrTokenPassword)
+
+      - bash: |
+          set -euo pipefail
+          unset http_proxy https_proxy no_proxy
+          helm package "$(chartPath)" --destination "$(Build.ArtifactStagingDirectory)"
+          helm push "$(Build.ArtifactStagingDirectory)/$(fluidaiHelmChartName)-${{ parameters.helmChartTargetVersion }}.tgz" \
+            oci://$(acrName).azurecr.io/$(helmPath)
+          echo "Pushed $(fluidaiHelmChartName) ${{ parameters.helmChartTargetVersion }} from fluidgpt-helm commit $(git -C "$(chartPath)" rev-parse --short HEAD)"
+        displayName: 'Helm Package and Push to ACR'
+
+- stage: 'Helm_Deploy'
+  ${{ if eq(parameters.publishChart, true) }}:
+    dependsOn: Publish_Chart
+  ${{ else }}:
+    dependsOn: []
+  jobs:
+  - deployment: 'Helm_Deploy_Application'
+    displayName: 'Helm Deploy FluidAI Chart ${{ parameters.helmChartTargetVersion }} to ${{ parameters.targetEnv }}'
+    environment: fluidai-${{ parameters.targetEnv }}
+    ${{ if eq(parameters.targetEnv, 'prod') }}:
+      pool:
+        name: deploy-agent-${{ parameters.targetEnv }}-${{ parameters.region }}
+    ${{ else }}:
+      pool:
+        name: nonp-dat-self-hosted-platform-shared
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - checkout: fluidgpt
+            path: fluidgpt-helm
+            displayName: 'Checkout fluidgpt-helm Repo (values + secret provider)'
+
+          - template: Kubernetes/azAks/template-steps-azAks-CmdLine-umi-kubeLogin.yaml@templates-app-deploy
+            parameters:
+              aksSubscriptionId: $(subscriptionId)
+              aksResourceGroup: $(aksClusterResourceGroup)
+              aksResourceName: $(aksClusterName)
+              umiClientID: $(solutionCicdUmi)
+              tenantID: $(tenantId)
+              useFederatedToken: true
+              useKubeLogin: false
+
+          - template: Kubernetes/Helm/template-steps-helm-CmdLine-acrLogin.yaml@templates-app-deploy
+            parameters:
+              authenticationMethod: 'Scope Map Token'
+              acrResourceName: $(acrName)
+              authUserId: $(apiAcrToken)
+              authSecret: $(apiAcrTokenPassword)
+
+          - bash: |
+              set -euo pipefail
+              kubectl create secret generic azure-key-vault-secret \
+                --from-literal=keyVaultName=$(keyVaultName) \
+                -n $(fluidaiNamespace) --dry-run=client -o yaml | kubectl apply -f -
+            displayName: 'Create Key Vault Name Secret'
+
+          - bash: kubectl apply -n $(fluidaiNamespace) -f $(chartPath)/secret_provider-${{ parameters.targetEnv }}.yml
+            displayName: 'Apply SecretProviderClass'
+
+          - bash: helm history $(fluidaiReleaseName) -n $(fluidaiNamespace) --max 5 || true
+            displayName: 'Helm History (before)'
+
+          - template: Kubernetes/Helm/template-steps-helm-CmdLine-upgrade_install.yaml@templates-app-deploy
+            parameters:
+              helmChartReleaseName: $(fluidaiReleaseName)
+              helmChartPath: 'oci://$(acrName).azurecr.io/$(helmPath)/$(fluidaiHelmChartName)'
+              helmChartTargetVersion: ${{ parameters.helmChartTargetVersion }}
+              helmChartTargetNamespace: $(fluidaiNamespace)
+              helmValuesPath: '$(chartPath)/values-${{ parameters.targetEnv }}.yaml'
+              helmArguments: "--set fluidgptBackendGeneralCredentials.azureKeyVault.secretName=azure-key-vault-secret \
+                              --atomic --timeout 15m --history-max 10 \
+                              --description 'build $(Build.BuildNumber) chart ${{ parameters.helmChartTargetVersion }}'"
+              setNoProxy: true
+
+          - bash: |
+              helm history $(fluidaiReleaseName) -n $(fluidaiNamespace) --max 5
+              kubectl rollout status deployment/fluid-gpt-engine -n $(fluidaiNamespace) --timeout=5m
+              kubectl get pods -n $(fluidaiNamespace)
+            displayName: 'Verify Deployment'
+
+          - bash: |
+              echo "Recent namespace events:"
+              kubectl get events -n $(fluidaiNamespace) --sort-by=.metadata.creationTimestamp | tail -50
+              kubectl logs deployment/fluid-gpt-engine -n $(fluidaiNamespace) --tail=50 || true
+            displayName: 'Debug FluidAI'
+            condition: always()
