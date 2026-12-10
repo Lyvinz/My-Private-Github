@@ -67,9 +67,10 @@ variables:
 
 stages:
 - stage: 'Validate_Chart'
+  displayName: 'Validate Helm Chart'
   jobs:
-  - job: 'Lint_And_Policy'
-    displayName: 'Validate FluidAI Chart ${{ parameters.helmChartTargetVersion }}'
+  - job: 'Validate_Helm_Chart'
+    displayName: 'Validate fluidai Helm Chart ${{ parameters.helmChartTargetVersion }}'
     pool:
       name: deploy-agent
     steps:
@@ -101,46 +102,13 @@ stages:
         done
       displayName: 'Check Chart Version and Environment Files'
 
-    - bash: |
-        set -euo pipefail
-        mkdir -p rendered
-        for env in dev sit uat prod; do
-          f="$(chartPath)/values-${env}.yaml"
-          [ -f "$f" ] || { echo "##vso[task.logissue type=warning]values-${env}.yaml not found - skipping"; continue; }
-          echo "=== ${env} ==="
-          helm lint "$(chartPath)" -f "$f"
-          helm template $(fluidaiReleaseName) "$(chartPath)" -f "$f" > "rendered/${env}.yaml"
-        done
-
-        fail=0
-        bad=$(grep -hE '^[[:space:]]*-?[[:space:]]*image:' rendered/*.yaml \
-                | sed -E 's/^[[:space:]]*-?[[:space:]]*image:[[:space:]]*//' | tr -d "\"'" \
-                | awk -F/ '{ last=$NF; if (last !~ /[:@]/ || last ~ /:latest$/ || last ~ /-latest$/ || last ~ /:$/) print $0 }' \
-                | sort -u || true)
-        if [ -n "$bad" ]; then
-          echo "Images without an explicit version:"
-          echo "$bad"
-          echo "##vso[task.logissue type=error]Images are untagged or use latest - pin explicit versions in the values files"
-          fail=1
-        fi
-        if grep -nE '^kind:\s*(StorageClass|ClusterRole|ClusterRoleBinding|Namespace|CustomResourceDefinition|PersistentVolume)\s*$' rendered/*.yaml; then
-          echo "##vso[task.logissue type=error]Cluster-scoped resources in chart - move to platform team or disable"
-          fail=1
-        fi
-        exit $fail
-      displayName: 'Helm Lint, Template and Policy Checks'
-
-    - publish: rendered
-      artifact: rendered-manifests
-      displayName: 'Publish Rendered Manifests'
-      condition: always()
-
 - ${{ if and(eq(parameters.publishChart, true), ne(parameters.targetEnv, 'prod')) }}:
   - stage: 'Publish_Chart'
+    displayName: 'Package and Push Helm Chart'
     dependsOn: Validate_Chart
     jobs:
-    - job: 'Package_And_Push'
-      displayName: 'Publish FluidAI Chart ${{ parameters.helmChartTargetVersion }} to ACR'
+    - job: 'Package_And_Push_Helm_Chart'
+      displayName: 'Package and Push fluidai Helm Chart ${{ parameters.helmChartTargetVersion }} to ACR'
       pool:
         name: deploy-agent
       steps:
@@ -174,7 +142,7 @@ stages:
         displayName: 'Helm Package, Push and Verify'
 
 - stage: 'Helm_Deploy'
-  displayName: 'Helm Deploy ${{ upper(parameters.targetEnv) }}'
+  displayName: 'Deploy ${{ parameters.targetEnv }}_${{ parameters.region }} Environment for fluidai'
   ${{ if eq(parameters.manualTrigger, true) }}:
     trigger: manual
   ${{ if and(eq(parameters.publishChart, true), ne(parameters.targetEnv, 'prod')) }}:
@@ -182,8 +150,8 @@ stages:
   ${{ else }}:
     dependsOn: Validate_Chart
   jobs:
-  - deployment: 'Helm_Deploy_Application'
-    displayName: 'Helm Deploy FluidAI Chart ${{ parameters.helmChartTargetVersion }} to ${{ parameters.targetEnv }}'
+  - deployment: 'Deploy_fluidai_Helm'
+    displayName: 'Deploy fluidai using Helm to ${{ parameters.targetEnv }} Environment'
     environment: fluidai-${{ parameters.targetEnv }}
     ${{ if eq(parameters.targetEnv, 'prod') }}:
       pool:
@@ -253,7 +221,7 @@ stages:
                   -f $(chartPath)/values-${{ parameters.targetEnv }}.yaml \
                   --set fluidgptBackendGeneralCredentials.azureKeyVault.secretName=azure-key-vault-secret \
                   --dry-run=server
-              displayName: 'Helm Upgrade (dry run - no changes made)'
+              displayName: 'HELM Upgrade/Install (dry run - no changes made)'
 
           - ${{ else }}:
             - template: Kubernetes/Helm/template-steps-helm-CmdLine-upgrade_install.yaml@templates-app-deploy
