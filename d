@@ -71,7 +71,7 @@ stages:
   - job: 'Lint_And_Policy'
     displayName: 'Validate FluidAI Chart ${{ parameters.helmChartTargetVersion }}'
     pool:
-      name: nonp-dat-self-hosted-platform-shared
+      name: deploy-agent
     steps:
     - checkout: fluidgpt
       path: fluidgpt-helm
@@ -142,7 +142,7 @@ stages:
     - job: 'Package_And_Push'
       displayName: 'Publish FluidAI Chart ${{ parameters.helmChartTargetVersion }} to ACR'
       pool:
-        name: nonp-dat-self-hosted-platform-shared
+        name: deploy-agent
       steps:
       - checkout: fluidgpt
         path: fluidgpt-helm
@@ -190,7 +190,7 @@ stages:
         name: deploy-agent-${{ parameters.targetEnv }}-${{ parameters.region }}
     ${{ else }}:
       pool:
-        name: nonp-dat-self-hosted-platform-shared
+        name: deploy-agent
     strategy:
       runOnce:
         deploy:
@@ -261,7 +261,7 @@ stages:
                 helmChartReleaseName: $(fluidaiReleaseName)
                 helmChartPath: '$(chartRepo)/$(fluidaiHelmChartName)'
                 helmChartTargetVersion: ${{ parameters.helmChartTargetVersion }}
-                helmChartTargetNamespace: $(fluidaiNamespace) 
+                helmChartTargetNamespace: $(fluidaiNamespace)
                 helmValuesPath: '$(chartPath)/values-${{ parameters.targetEnv }}.yaml'
                 helmArguments: "--set fluidgptBackendGeneralCredentials.azureKeyVault.secretName=azure-key-vault-secret \
                                 --atomic --timeout 15m --history-max 10 \
