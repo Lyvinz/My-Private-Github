@@ -6,245 +6,171 @@ resources:
     type: git
     name: 'DCX-Devops/templates-app-deploy'
     ref: main
-  - repository: fluidgpt
-    type: git
-    name: 'Data Engineering/fluidgpt-helm'
-    ref: refs/heads/main
 
 parameters:
-- name: targetEnv
+- name: agentPool
+  displayName: 'Agent pool to validate'
   type: string
+  default: nonp-dat-self-hosted-platform-shared
   values:
-    - dev
-    - sit
-    - uat
-    - prod
+  - nonp-dat-self-hosted-platform-shared
+  - deploy-agent
 
-- name: helmChartTargetVersion
+- name: environment
   type: string
+  default: dev
   values:
-    - 0.1.0
+  - dev
 
-- name: region
+- name: coreDbHost
   type: string
-  default: cac
-  values:
-    - cac
-    - cae
+  default: zvmdbyocdevcae.int100.cibcfcib.com
 
-- name: publishChart
-  displayName: 'Publish chart to ACR (new chart version, non-prod only)'
-  type: boolean
-  default: false
+- name: sipHost
+  type: string
+  default: zvmsipyocdevcae.int100.cibcfcib.com
 
-- name: dryRun
-  displayName: 'Dry run (validate against the cluster, change nothing)'
+- name: vmPorts
+  displayName: 'VM ports to test (space separated)'
+  type: string
+  default: '22'
+
+- name: aksApiHost
+  displayName: 'AKS private API server FQDN (from the cluster Overview page)'
+  type: string
+  default: 'tbc'
+
+- name: runIdentityCheck
+  displayName: 'Run identity/AKS RBAC check (deploy-agent only, needs a real solutionCicdUmi)'
   type: boolean
   default: false
 
 variables:
-- ${{ if eq(parameters.targetEnv, 'prod') }}:
-  - group: fluidai-${{ parameters.targetEnv }}-${{ parameters.region }}
-  - group: fluidai-shared-prod
-- ${{ else }}:
-  - group: fluidai-${{ parameters.targetEnv }}
-  - group: fluidai-shared
-- name: fluidaiHelmChartName
-  value: new-chart
-- name: chartPath
-  value: $(Pipeline.Workspace)/fluidgpt-helm
-- name: chartRepo
-  value: oci://$(acrName).azurecr.io/$(helmPath)
+- group: fluidai-shared
+- group: fluidai-${{ parameters.environment }}
+- name: results
+  value: $(Build.ArtifactStagingDirectory)/results.md
 
-stages:
-- stage: 'Validate_Chart'
-  jobs:
-  - job: 'Lint_And_Policy'
-    displayName: 'Validate FluidAI Chart ${{ parameters.helmChartTargetVersion }}'
-    pool:
-      name: nonp-dat-self-hosted-platform-shared
-    steps:
-    - checkout: fluidgpt
-      path: fluidgpt-helm
-      displayName: 'Checkout fluidgpt-helm Repo'
+jobs:
+- job: ValidateAgent
+  displayName: 'DSO-1820 checks on ${{ parameters.agentPool }}'
+  timeoutInMinutes: 20
+  pool:
+    name: ${{ parameters.agentPool }}
+  steps:
+  - checkout: none
+
+  - bash: |
+      {
+        echo "# DSO-1820 results: ${{ parameters.agentPool }}"
+        echo "Run: $(Build.BuildNumber) | $(date -u '+%Y-%m-%d %H:%M UTC') | Environment: ${{ parameters.environment }}"
+        echo
+        echo "## 1. Agent"
+        echo "- Pool: ${{ parameters.agentPool }}"
+        echo "- Agent name: $(Agent.Name)"
+        echo "- Host: $(hostname -f 2>/dev/null || hostname)"
+        echo "- OS: $(. /etc/os-release 2>/dev/null && echo "$PRETTY_NAME" || uname -sr)"
+        echo "- Agent version: $(Agent.Version)"
+        echo "- Running as: $(whoami)"
+        if [ -f /.dockerenv ] || grep -qaE 'docker|containerd|kubepods' /proc/1/cgroup 2>/dev/null || [ -n "${KUBERNETES_SERVICE_HOST:-}" ]; then
+          echo "- Type: container-based"
+        else
+          echo "- Type: VM-based"
+        fi
+        echo "- Proxy configured: $([ -n "${HTTPS_PROXY:-${https_proxy:-}}" ] && echo yes || echo no)"
+        echo "- Federated token file present: $([ -n "${AZURE_FEDERATED_TOKEN_FILE:-}" ] && [ -f "${AZURE_FEDERATED_TOKEN_FILE}" ] && echo yes || echo no)"
+      } | tee -a "$(results)"
+    displayName: 'Agent host and type'
+    continueOnError: true
+
+  - bash: |
+      v() { if command -v "$1" >/dev/null 2>&1; then echo "- $1: $(eval "$2" 2>&1 | head -1)"; else echo "- $1: NOT INSTALLED"; fi; }
+      {
+        echo
+        echo "## 2. Tools (pre-installed on the agent)"
+        v az        "az version --query '\"azure-cli\"' -o tsv"
+        v kubectl   "kubectl version --client -o yaml | grep gitVersion"
+        v helm      "helm version --short"
+        v kubelogin "kubelogin --version | grep -i version"
+        v podman    "podman --version"
+        v docker    "docker --version"
+        v ssh       "ssh -V 2>&1"
+        v git       "git --version"
+      } | tee -a "$(results)"
+    displayName: 'Tool versions'
+    continueOnError: true
+
+  - bash: |
+      test_port() {
+        if timeout 5 bash -c "</dev/tcp/$1/$2" 2>/dev/null; then echo "OPEN"; else echo "BLOCKED/UNREACHABLE"; fi
+      }
+      check_host() {
+        local label="$1" host="$2" ports="$3"
+        if [ "$host" = "tbc" ]; then echo "- ${label}: NOT TESTED (host not supplied)"; return; fi
+        ip=$(getent hosts "$host" | awk '{print $1}' | head -1)
+        if [ -n "$ip" ]; then
+          echo "- ${label} (${host} -> ${ip}): DNS OK"
+        else
+          echo "- ${label} (${host}): DNS FAILED"
+          return
+        fi
+        for p in $ports; do echo "  - port ${p}: $(test_port "$host" "$p")"; done
+      }
+      {
+        echo
+        echo "## 3. Network connectivity (direct TCP, no proxy, no login)"
+        check_host "AKS API server" "${{ parameters.aksApiHost }}" "443"
+        check_host "Core DB VM"     "${{ parameters.coreDbHost }}" "${{ parameters.vmPorts }}"
+        check_host "SIP/SBC VM"     "${{ parameters.sipHost }}"    "${{ parameters.vmPorts }}"
+        check_host "FluidAI ACR"    "$(acrName).azurecr.io"         "443"
+        echo
+        echo "_A port test proves network reachability only, not SSH or deployment-account access._"
+      } | tee -a "$(results)"
+    displayName: 'Connectivity tests'
+    continueOnError: true
+
+  - ${{ if and(eq(parameters.runIdentityCheck, true), eq(parameters.agentPool, 'deploy-agent')) }}:
+    - template: Kubernetes/azAks/template-steps-azAks-CmdLine-umi-kubeLogin.yaml@templates-app-deploy
+      parameters:
+        aksSubscriptionId: $(subscriptionId)
+        aksResourceGroup: $(aksClusterResourceGroup)
+        aksResourceName: $(aksClusterName)
+        umiClientID: $(solutionCicdUmi)
+        tenantID: $(tenantId)
+        useFederatedToken: true
+        useKubeLogin: false
 
     - bash: |
-        set -euo pipefail
-        chartName=$(awk '/^name:/{print $2; exit}' "$(chartPath)/Chart.yaml")
-        chartVersion=$(awk '/^version:/{gsub(/"/,"",$2); print $2; exit}' "$(chartPath)/Chart.yaml")
-        echo "Chart: $chartName $chartVersion (fluidgpt-helm commit $(git -C "$(chartPath)" rev-parse --short HEAD))"
-        if [ "$chartName" != "$(fluidaiHelmChartName)" ]; then
-          echo "##vso[task.logissue type=error]Chart.yaml name is $chartName but the pipeline expects $(fluidaiHelmChartName)"
-          exit 1
-        fi
-        if [ "$chartVersion" != "${{ parameters.helmChartTargetVersion }}" ]; then
-          echo "##vso[task.logissue type=error]Chart.yaml version is $chartVersion but helmChartTargetVersion is ${{ parameters.helmChartTargetVersion }}"
-          exit 1
-        fi
-        for f in values-${{ parameters.targetEnv }}.yaml secret_provider-${{ parameters.targetEnv }}.yml; do
-          [ -f "$(chartPath)/$f" ] || { echo "##vso[task.logissue type=error]$f not found in fluidgpt-helm"; exit 1; }
-        done
-      displayName: 'Check Chart Version and Environment Files'
-
-    - bash: |
-        set -euo pipefail
-        mkdir -p rendered
-        for env in dev sit uat prod; do
-          f="$(chartPath)/values-${env}.yaml"
-          [ -f "$f" ] || { echo "##vso[task.logissue type=warning]values-${env}.yaml not found - skipping"; continue; }
-          echo "=== ${env} ==="
-          helm lint "$(chartPath)" -f "$f"
-          helm template $(fluidaiReleaseName) "$(chartPath)" -f "$f" > "rendered/${env}.yaml"
-        done
-
-        fail=0
-        bad=$(grep -hE '^[[:space:]]*-?[[:space:]]*image:' rendered/*.yaml \
-                | sed -E 's/^[[:space:]]*-?[[:space:]]*image:[[:space:]]*//' | tr -d "\"'" \
-                | awk -F/ '{ last=$NF; if (last !~ /[:@]/ || last ~ /:latest$/ || last ~ /-latest$/ || last ~ /:$/) print $0 }' \
-                | sort -u || true)
-        if [ -n "$bad" ]; then
-          echo "Images without an explicit version:"
-          echo "$bad"
-          echo "##vso[task.logissue type=error]Images are untagged or use latest - pin explicit versions in the values files"
-          fail=1
-        fi
-        if grep -nE '^kind:\s*(StorageClass|ClusterRole|ClusterRoleBinding|Namespace|CustomResourceDefinition|PersistentVolume)\s*$' rendered/*.yaml; then
-          echo "##vso[task.logissue type=error]Cluster-scoped resources in chart - move to platform team or disable"
-          fail=1
-        fi
-        exit $fail
-      displayName: 'Helm Lint, Template and Policy Checks'
-
-    - publish: rendered
-      artifact: rendered-manifests
-      displayName: 'Publish Rendered Manifests'
+        ns="$(fluidaiNamespace)"
+        {
+          echo
+          echo "## 4. Identity and AKS RBAC (${ns})"
+          echo "- Azure login: $(az account show --query user.type -o tsv 2>/dev/null || echo FAILED)"
+          for check in "create deployments" "create secrets" "create secretproviderclasses.secrets-store.csi.x-k8s.io" \
+                       "create roles" "create rolebindings" "get pods/log"; do
+            echo "  - ${check} in ${ns}: $(kubectl auth can-i $check -n "$ns" 2>/dev/null || echo no)"
+          done
+          echo "  - create customresourcedefinitions (cluster-wide, expected no): $(kubectl auth can-i create customresourcedefinitions 2>/dev/null || echo no)"
+        } | tee -a "$(results)"
+      displayName: 'Identity and RBAC check'
       condition: always()
+      continueOnError: true
 
-- ${{ if and(eq(parameters.publishChart, true), ne(parameters.targetEnv, 'prod')) }}:
-  - stage: 'Publish_Chart'
-    dependsOn: Validate_Chart
-    jobs:
-    - job: 'Package_And_Push'
-      displayName: 'Publish FluidAI Chart ${{ parameters.helmChartTargetVersion }} to ACR'
-      pool:
-        name: nonp-dat-self-hosted-platform-shared
-      steps:
-      - checkout: fluidgpt
-        path: fluidgpt-helm
-        displayName: 'Checkout fluidgpt-helm Repo'
+  - ${{ else }}:
+    - bash: |
+        {
+          echo
+          echo "## 4. Identity and AKS RBAC"
+          echo "- NOT TESTED: no CI/CD UMI yet (solutionCicdUmi = tbc). Blocked on Terraform Cloud."
+          echo "- The team kubeLogin template needs the federated token file, which only exists on deploy-agent."
+        } | tee -a "$(results)"
+      displayName: 'Identity check (skipped)'
 
-      - template: Kubernetes/Helm/template-steps-helm-CmdLine-acrLogin.yaml@templates-app-deploy
-        parameters:
-          authenticationMethod: 'Scope Map Token'
-          acrResourceName: $(acrName)
-          authUserId: $(apiAcrToken)
-          authSecret: $(apiAcrTokenPassword)
+  - bash: cat "$(results)"
+    displayName: 'Results summary'
+    condition: always()
 
-      - bash: |
-          set -euo pipefail
-          unset http_proxy https_proxy no_proxy
-          if helm show chart $(chartRepo)/$(fluidaiHelmChartName) --version ${{ parameters.helmChartTargetVersion }} >/dev/null 2>&1; then
-            echo "##vso[task.logissue type=error]$(fluidaiHelmChartName) ${{ parameters.helmChartTargetVersion }} is already published. Bump the chart version in fluidgpt-helm and add it to helmChartTargetVersion."
-            exit 1
-          fi
-          helm package "$(chartPath)" --destination "$(Build.ArtifactStagingDirectory)"
-          helm push "$(Build.ArtifactStagingDirectory)/$(fluidaiHelmChartName)-${{ parameters.helmChartTargetVersion }}.tgz" $(chartRepo)
-          helm show chart $(chartRepo)/$(fluidaiHelmChartName) --version ${{ parameters.helmChartTargetVersion }}
-          echo "Published $(fluidaiHelmChartName) ${{ parameters.helmChartTargetVersion }} from fluidgpt-helm commit $(git -C "$(chartPath)" rev-parse --short HEAD)"
-        displayName: 'Helm Package, Push and Verify'
-
-- stage: 'Helm_Deploy'
-  ${{ if and(eq(parameters.publishChart, true), ne(parameters.targetEnv, 'prod')) }}:
-    dependsOn: Publish_Chart
-  ${{ else }}:
-    dependsOn: Validate_Chart
-  jobs:
-  - deployment: 'Helm_Deploy_Application'
-    displayName: 'Helm Deploy FluidAI Chart ${{ parameters.helmChartTargetVersion }} to ${{ parameters.targetEnv }}'
-    environment: fluidai-${{ parameters.targetEnv }}
-    ${{ if eq(parameters.targetEnv, 'prod') }}:
-      pool:
-        name: deploy-agent-${{ parameters.targetEnv }}-${{ parameters.region }}
-    ${{ else }}:
-      pool:
-        name: nonp-dat-self-hosted-platform-shared
-    strategy:
-      runOnce:
-        deploy:
-          steps:
-          - checkout: fluidgpt
-            path: fluidgpt-helm
-            displayName: 'Checkout fluidgpt-helm Repo (values + secret provider)'
-
-          - template: Kubernetes/azAks/template-steps-azAks-CmdLine-umi-kubeLogin.yaml@templates-app-deploy
-            parameters:
-              aksSubscriptionId: $(subscriptionId)
-              aksResourceGroup: $(aksClusterResourceGroup)
-              aksResourceName: $(aksClusterName)
-              umiClientID: $(solutionCicdUmi)
-              tenantID: $(tenantId)
-              useFederatedToken: true
-              useKubeLogin: false
-
-          - template: Kubernetes/Helm/template-steps-helm-CmdLine-acrLogin.yaml@templates-app-deploy
-            parameters:
-              authenticationMethod: 'Scope Map Token'
-              acrResourceName: $(acrName)
-              authUserId: $(apiAcrToken)
-              authSecret: $(apiAcrTokenPassword)
-
-          - bash: |
-              set -euo pipefail
-              kubectl create secret generic azure-key-vault-secret \
-                --from-literal=keyVaultName=$(keyVaultName) \
-                -n $(fluidaiNamespace) --dry-run=client -o yaml \
-                | kubectl apply ${{ iif(eq(parameters.dryRun, true), '--dry-run=server', '') }} -f -
-            displayName: "Create Key Vault Name Secret${{ iif(eq(parameters.dryRun, true), ' (dry run)', '') }}"
-
-          - bash: |
-              set -euo pipefail
-              kubectl apply ${{ iif(eq(parameters.dryRun, true), '--dry-run=server', '') }} \
-                -n $(fluidaiNamespace) -f $(chartPath)/secret_provider-${{ parameters.targetEnv }}.yml
-            displayName: "Apply SecretProviderClass${{ iif(eq(parameters.dryRun, true), ' (dry run)', '') }}"
-
-          - bash: helm history $(fluidaiReleaseName) -n $(fluidaiNamespace) --max 5 || true
-            displayName: 'Helm History (before)'
-
-          - ${{ if eq(parameters.dryRun, true) }}:
-            - bash: |
-                set -euo pipefail
-                unset http_proxy https_proxy no_proxy
-                helm upgrade --install $(fluidaiReleaseName) $(chartRepo)/$(fluidaiHelmChartName) \
-                  --version ${{ parameters.helmChartTargetVersion }} \
-                  --namespace $(fluidaiNamespace) \
-                  -f $(chartPath)/values-${{ parameters.targetEnv }}.yaml \
-                  --set fluidgptBackendGeneralCredentials.azureKeyVault.secretName=azure-key-vault-secret \
-                  --dry-run=server
-              displayName: 'Helm Upgrade (dry run - no changes made)'
-
-          - ${{ else }}:
-            - template: Kubernetes/Helm/template-steps-helm-CmdLine-upgrade_install.yaml@templates-app-deploy
-              parameters:
-                helmChartReleaseName: $(fluidaiReleaseName)
-                helmChartPath: '$(chartRepo)/$(fluidaiHelmChartName)'
-                helmChartTargetVersion: ${{ parameters.helmChartTargetVersion }}
-                helmChartTargetNamespace: $(fluidaiNamespace)
-                helmValuesPath: '$(chartPath)/values-${{ parameters.targetEnv }}.yaml'
-                helmArguments: "--set fluidgptBackendGeneralCredentials.azureKeyVault.secretName=azure-key-vault-secret \
-                                --atomic --timeout 15m --history-max 10 \
-                                --description 'build $(Build.BuildNumber) chart ${{ parameters.helmChartTargetVersion }}'"
-                setNoProxy: true
-
-            - bash: |
-                set -euo pipefail
-                helm history $(fluidaiReleaseName) -n $(fluidaiNamespace) --max 5
-                kubectl rollout status deployment/fluid-gpt-engine -n $(fluidaiNamespace) --timeout=5m
-                kubectl get pods -n $(fluidaiNamespace)
-              displayName: 'Verify Deployment'
-
-          - bash: |
-              echo "Recent namespace events:"
-              kubectl get events -n $(fluidaiNamespace) --sort-by=.metadata.creationTimestamp | tail -50
-              kubectl logs deployment/fluid-gpt-engine -n $(fluidaiNamespace) --tail=50 || true
-            displayName: 'Debug FluidAI'
-            condition: always()
+  - publish: $(Build.ArtifactStagingDirectory)
+    artifact: dso-1820-results-${{ parameters.agentPool }}
+    displayName: 'Publish results'
+    condition: always()
