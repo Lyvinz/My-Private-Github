@@ -100,8 +100,15 @@ stages:
       - bash: |
           set -euo pipefail
           unset http_proxy https_proxy no_proxy
-          helm show chart $(chartRepo)/$(fluidaiHelmChartName) --version ${{ parameters.helmChartTargetVersion }}
-        displayName: 'Verify Chart ${{ parameters.helmChartTargetVersion }} in ACR'
+          helm pull $(chartRepo)/$(fluidaiHelmChartName) --version ${{ parameters.helmChartTargetVersion }} \
+            --destination "$(Build.ArtifactStagingDirectory)"
+        displayName: 'Verify and Pull Chart ${{ parameters.helmChartTargetVersion }} from ACR'
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish Helm Chart Artifact'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/$(fluidaiHelmChartName)-${{ parameters.helmChartTargetVersion }}.tgz'
+        artifact: 'helm-chart'
 
 - ${{ each env in parameters.environments }}:
   - stage: Release_${{ env }}_${{ parameters.region }}
@@ -115,8 +122,8 @@ stages:
     - ${{ else }}:
       - group: fluidai-${{ env }}
       - group: fluidai-shared
-    - name: chartRepo
-      value: oci://$(acrName).azurecr.io/$(helmPath)
+    - name: chartPackage
+      value: $(Pipeline.Workspace)/helm-chart/$(fluidaiHelmChartName)-${{ parameters.helmChartTargetVersion }}.tgz
     jobs:
     - deployment: DeployFluidaiHelm
       displayName: 'Deploy fluidai using Helm to ${{ env }} Environment'
@@ -134,6 +141,10 @@ stages:
             - checkout: fluidgpt
               path: fluidgpt-helm
               displayName: 'Checkout fluidgpt-helm Repo'
+
+            - download: current
+              artifact: helm-chart
+              displayName: 'Download Helm Chart Artifact'
 
             - task: HelmInstaller@1
               displayName: 'Install Helm $(helmVersion)'
@@ -155,13 +166,6 @@ stages:
                 useFederatedToken: true
                 useKubeLogin: false
 
-            - template: Kubernetes/Helm/template-steps-helm-CmdLine-acrLogin.yaml@templates-app-deploy
-              parameters:
-                authenticationMethod: 'Scope Map Token'
-                acrResourceName: $(acrName)
-                authUserId: $(apiAcrToken)
-                authSecret: $(apiAcrTokenPassword)
-
             - bash: |
                 set -euo pipefail
                 kubectl create secret generic azure-key-vault-secret \
@@ -176,8 +180,7 @@ stages:
               - bash: |
                   set -euo pipefail
                   unset http_proxy https_proxy no_proxy
-                  helm upgrade --install $(fluidaiReleaseName) $(chartRepo)/$(fluidaiHelmChartName) \
-                    --version ${{ parameters.helmChartTargetVersion }} \
+                  helm upgrade --install $(fluidaiReleaseName) $(chartPackage) \
                     --namespace $(fluidaiNamespace) \
                     -f $(chartPath)/values-${{ env }}.yaml \
                     --set fluidgptBackendGeneralCredentials.azureKeyVault.secretName=azure-key-vault-secret \
@@ -188,7 +191,7 @@ stages:
               - template: Kubernetes/Helm/template-steps-helm-CmdLine-upgrade_install.yaml@templates-app-deploy
                 parameters:
                   helmChartReleaseName: $(fluidaiReleaseName)
-                  helmChartPath: '$(chartRepo)/$(fluidaiHelmChartName)'
+                  helmChartPath: '$(chartPackage)'
                   helmChartTargetVersion: ${{ parameters.helmChartTargetVersion }}
                   helmChartTargetNamespace: $(fluidaiNamespace)
                   helmValuesPath: '$(chartPath)/values-${{ env }}.yaml'
