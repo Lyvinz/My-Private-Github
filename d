@@ -48,8 +48,6 @@ parameters:
 variables:
 - name: fluidaiHelmChartName
   value: new-chart
-- name: helmVersion   # Build stage only (VM agent has no Helm); deploy-agent uses its preinstalled Helm
-  value: '3.17.3'
 - name: chartPath
   value: $(Pipeline.Workspace)/fluidgpt-helm
 
@@ -116,8 +114,6 @@ stages:
 - ${{ each env in parameters.environments }}:
   - stage: Release_${{ env }}_${{ parameters.region }}
     displayName: 'Deploy ${{ env }}_${{ parameters.region }} Environment for fluidai'
-    # Manual stages cannot have dependencies, so they are standalone and you click Run once Build is green.
-    # The helm-chart artifact from Build is still downloaded from this same run.
     ${{ if eq(parameters.manualTrigger, true) }}:
       trigger: manual
       dependsOn: []
@@ -155,7 +151,6 @@ stages:
               artifact: helm-chart
               displayName: 'Download Helm Chart Artifact'
 
-            # Helm and kubectl come preinstalled on the deploy-agent image (same as cicd-pbb helm-deploy.yaml).
             - bash: |
                 set -e
                 helm version --short
