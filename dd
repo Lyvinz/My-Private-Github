@@ -1,0 +1,27 @@
+# 1. Check tools
+az version
+kubectl version --client
+kubelogin --version
+
+# 2. Check network (expect a 10.x address, then 401 or 200)
+nslookup e6e938f57eb60c01b29f2737e4b22bf6-priv.portal.hcp.canadacentral.azmk8s.io
+curl -sk -o /dev/null -w "%{http_code}\n" --noproxy '*' https://e6e938f57eb60c01b29f2737e4b22bf6-priv.portal.hcp.canadacentral.azmk8s.io/healthz
+
+# 3. Log in (finish the sign-in on your laptop browser)
+az login --use-device-code
+az account set --subscription 3f90d372-6ae2-4c62-87bd-b7b5b8f6cf63
+
+# 4. Get cluster credentials into your own file
+az aks get-credentials -g z-rg-dat-shared-dev-cac-pbc -n z-aks-dat-shared-dev-cac-pbc --file ~/fluidai-kubeconfig
+export KUBECONFIG=~/fluidai-kubeconfig
+kubelogin convert-kubeconfig -l azurecli
+
+# 5. Look (read-only)
+export NO_PROXY=$NO_PROXY,.azmk8s.io
+kubectl get pods -n fluidai-dev -o wide
+kubectl auth can-i --list -n fluidai-dev
+
+# 6. Clean up
+rm -f ~/fluidai-kubeconfig
+unset KUBECONFIG
+az logout
