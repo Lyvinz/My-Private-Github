@@ -30,6 +30,11 @@ parameters:
   default:
     - dev
 
+- name: manualTrigger
+  displayName: 'Deploy stages wait for a manual Run click (like cicd-pbb helm-deploy.yaml)'
+  type: boolean
+  default: true
+
 - name: publishChart
   displayName: 'Build and push chart to ACR (new chart version)'
   type: boolean
@@ -43,10 +48,8 @@ parameters:
 variables:
 - name: fluidaiHelmChartName
   value: new-chart
-- name: helmVersion
+- name: helmVersion   # Build stage only (VM agent has no Helm); deploy-agent uses its preinstalled Helm
   value: '3.17.3'
-- name: kubectlVersion
-  value: '1.32.3'
 - name: chartPath
   value: $(Pipeline.Workspace)/fluidgpt-helm
 
@@ -113,8 +116,14 @@ stages:
 - ${{ each env in parameters.environments }}:
   - stage: Release_${{ env }}_${{ parameters.region }}
     displayName: 'Deploy ${{ env }}_${{ parameters.region }} Environment for fluidai'
-    dependsOn: Build
-    condition: succeeded('Build')
+    # Manual stages cannot have dependencies, so they are standalone and you click Run once Build is green.
+    # The helm-chart artifact from Build is still downloaded from this same run.
+    ${{ if eq(parameters.manualTrigger, true) }}:
+      trigger: manual
+      dependsOn: []
+    ${{ else }}:
+      dependsOn: Build
+      condition: succeeded('Build')
     variables:
     - ${{ if eq(env, 'prod') }}:
       - group: fluidai-prod-${{ parameters.region }}
@@ -146,15 +155,12 @@ stages:
               artifact: helm-chart
               displayName: 'Download Helm Chart Artifact'
 
-            - task: HelmInstaller@1
-              displayName: 'Install Helm $(helmVersion)'
-              inputs:
-                helmVersionToInstall: $(helmVersion)
-
-            - task: KubectlInstaller@0
-              displayName: 'Install kubectl $(kubectlVersion)'
-              inputs:
-                kubectlVersion: $(kubectlVersion)
+            # Helm and kubectl come preinstalled on the deploy-agent image (same as cicd-pbb helm-deploy.yaml).
+            - bash: |
+                set -e
+                helm version --short
+                kubectl version --client
+              displayName: 'Show preinstalled Helm and kubectl versions'
 
             - template: Kubernetes/azAks/template-steps-azAks-CmdLine-umi-kubeLogin.yaml@templates-app-deploy
               parameters:
