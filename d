@@ -151,12 +151,6 @@ stages:
               artifact: helm-chart
               displayName: 'Download Helm Chart Artifact'
 
-            - bash: |
-                set -e
-                helm version --short
-                kubectl version --client
-              displayName: 'Show preinstalled Helm and kubectl versions'
-
             - template: Kubernetes/azAks/template-steps-azAks-CmdLine-umi-kubeLogin.yaml@templates-app-deploy
               parameters:
                 aksSubscriptionId: $(subscriptionId)
