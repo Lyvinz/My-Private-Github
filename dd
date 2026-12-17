@@ -25,3 +25,16 @@ kubectl auth can-i --list -n fluidai-dev
 rm -f ~/fluidai-kubeconfig
 unset KUBECONFIG
 az logout
+
+
+az aks show -g z-rg-dat-shared-dev-cac-pbc -n z-aks-dat-shared-dev-cac-pbc --query "addonProfiles.azureKeyvaultSecretsProvider.enabled" -o tsv
+
+az aks show -g z-rg-dat-shared-dev-cac-pbc -n z-aks-dat-shared-dev-cac-pbc --query "{azureRbac:aadProfile.enableAzureRbac, localAccountsDisabled:disableLocalAccounts, k8s:kubernetesVersion}" -o json
+
+az aks show -g z-rg-dat-shared-dev-cac-pbc -n z-aks-dat-shared-dev-cac-pbc --query "{oidcIssuer:oidcIssuerProfile.enabled, workloadIdentity:securityProfile.workloadIdentity.enabled}" -o json
+
+az role assignment list --scope $(az aks show -g z-rg-dat-shared-dev-cac-pbc -n z-aks-dat-shared-dev-cac-pbc --query id -o tsv) --include-inherited -o table
+
+az identity list --query "[?contains(name,'fluidai')].{name:name, rg:resourceGroup, clientId:clientId}" -o table
+
+az logout
