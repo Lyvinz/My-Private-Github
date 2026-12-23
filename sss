@@ -1,0 +1,117 @@
+FluidAI DevSecOps reference
+Dec 23, 2026 · @Someone
+Overview
+FluidAI runs in three places: the application on AKS, its databases on a Core DB VM, and its voice/SIP service on a SIP VM. The vendor builds and publishes every container image; FCIB does not build FluidAI code, it deploys the vendor’s images.
+Part	Runs on	Deployed by	Source repo
+FluidGPT app (engine, chat apps, FusionAuth, Temporal, ingress, observability)	AKS, namespace fluidai	Helm chart pipeline	Data Engineering/fluidgpt-helm
+Databases (MongoDB, Postgres, backups)	Core DB VM	SSH + podman-compose pipeline	Data Engineering/fluidai-coredb-docker
+LiveKit SIP	SIP VM	SSH + podman-compose pipeline	LiveKit compose files (livekit/)
+• Images come from the vendor’s Azure Container Registry; the Helm values and compose files only reference them, so no Dockerfiles exist in these repos.
+• The pipelines live in the fluid-ai-iac repo in the Azure DevOps org FCIB-SSU, project Data Engineering.
+Environments and resources
+Dev runs in Canada East and Canada Central; prod runs in Canada Central (cac).
+Resource	Dev	Prod
+AKS cluster	DAT shared cluster, Canada Central, private API (resolves to 10.47.19.4)	z-aks-dat-cluster-prd-cac-put (RG z-rg-dat-cluster-prd-cac-put, 10.46.24.0/25)
+AKS namespace	per environment	fluidai
+Core DB VM	zvmdbyocdevcae 10.47.146.9 (zvmdbyocdevcae.int100.cibcfcib.com)	zvmdbccpprdcac 10.46.26.8
+SIP VM	zvmsipyocdevcae 10.47.146.8	zvmsipccpprdcac 10.46.26.11
+Management VMs		zvmmg1 10.46.26.7, zvmmg2 10.46.26.10
+Key Vault		z-kv-fluid-ai-prd-cac-gen
+Log Analytics		z-log-fluidai-prd-cac-gen
+VNet / NSG	z-vnet-fluidai-dev-cae-network / z-nsg-fluidai_main-dev-cae-network	
+Container registry	zcranansiacrnonpcacecn (firewalled)	
+• Dev subscription: 3f90d372-6ae2-4c62-87bd-b7b5b8f6cf63; tenant: e6d1b1f5-53e8-4cf8-a3bc-5b360fc1ccef.
+• Service account on both VMs: svc_agent_fluidai.
+• Brendon Duncan is the FluidAI lead; his Linux user on the VMs is duncanb4.
+Azure DevOps
+The pipelines use two agent types, and neither can do every step on its own: the VM pool reaches the FluidAI registry, and the AKS-hosted pool reaches the cluster.
+Agent pool	Where it runs	Tools	Reaches
+nonp-dat-self-hosted-platform-shared	VM zvmadc0shdcac, 10.47.11.11 (shared)	Linux shell, ssh/scp; no Helm installed	The FluidAI ACR (used for chart build and push)
+deploy-agent (prod: deploy-agent-prod-<region>)	Pods on AKS	Helm v4.3.0, kubectl v1.37.3 preinstalled	The cluster; gets EOF on the FluidAI ACR
+Repositories
+• DCX-Devops/templates-app-deploy: the team templates the Helm pipeline uses (ACR login with a scope-map token, AKS login with a managed identity, Helm upgrade/install).
+• Data Engineering/fluidgpt-helm: the vendor Helm chart (branch main).
+• Data Engineering/fluidai-coredb-docker: Core DB compose files in database_docker_deployment_config/.
+• fluid-ai-iac: the FluidAI pipeline YAML files.
+Variable groups
+• fluidai-shared: values common to all environments, including buildPool and helmVersion.
+• fluidai-dev (prod: fluidai-prod-<region> and fluidai-shared-prod): per-environment values such as subscriptionId, tenantId, aksClusterName, aksClusterResourceGroup and solutionCicdUmi.
+• Server details for the VM pipelines (APP_SERVER_HOST, APP_SERVER_USER, APP_SERVER_APP_DIRECTORY, APP_SERVER_SSH_KNOWN_HOSTS) are declared in the pipeline YAML, following the team’s SSH deploy convention.
+Environments: fluidai-<env> for the Helm deploy, fluidai-coredb-<env> and fluidai-sip-<env> for the VM deploys, each with an approval check.
+Pipeline conventions: trigger: none; deploy stages are manual-trigger stages with dependsOn: [], since manually triggered stages cannot have dependencies.
+Helm chart
+The vendor chart is new-chart version 0.1.0, with one values file per environment (values-<env>.yaml); enabledServices in that file decides what runs on AKS.
+Runs on AKS (true in dev)	Not on AKS (false in dev)
+fluidGptEngine, nextjsChatApp, nextjsAppEmbeddedBot, nextjsApp	mongoDb, postgresDb, qdrantVectordb, minio, createMinioBucket, elasticsearch
+fusionauth, temporal	temporalUi, temporalAdminTools
+ingress, observability	ollama, fluidgptPptCreator, expandableStorageClass
+• The databases are off in the chart because they run on the Core DB VM; the chart points MongoDB at zvmdbyocdevcae.int100.cibcfcib.com with tls: false, pending a PKI certificate reissued with an IP SAN.
+• App images use the development-latest tag with imagePullPolicy: Always, so a rollback does not return to the previous image.
+• The deploy passes --set fluidgptBackendGeneralCredentials.azureKeyVault.secretName=azure-key-vault-secret --atomic --timeout 15m --history-max 10. Helm 4 renames --atomic to --rollback-on-failure.
+• Secrets reach the pods through the Key Vault CSI driver and a SecretProviderClass created during the deploy.
+• values-dev.yaml contains plaintext tokens, so rendered copies must not be left on shared machines.
+AKS cluster
+The chart needs only namespace-level access: it installs no CRDs, ClusterRoles or IngressClasses.
+Setting	Value
+Kubernetes version	1.36.6
+Azure RBAC for Kubernetes	Enabled
+Local accounts	Disabled (no --admin kubeconfig)
+API server	Private (e6e938f57eb60c01b29f2737e4b22bf6-priv.portal.hcp.canadacentral.azmk8s.io)
+Key Vault CSI add-on	Enabled
+• The only cluster-scoped template is expandable-storageclass.yaml (StorageClass expandable-standard, disk.csi.azure.com, reclaimPolicy: Delete), gated by enabledServices.expandableStorageClass, which is false.
+• Persistent volume claims use managed-csi (built into AKS) and managed-csi-tagged, which must already exist on the cluster.
+• With Azure RBAC on and local accounts off, every login goes through Entra ID; a user without listClusterUserCredential gets AuthorizationFailed from az aks get-credentials.
+• The shared workstation FBBF1025005 (kubectl v1.30.1) can resolve and reach the private API; run read-only kubectl there only, and delete the kubeconfig afterwards.
+Identity and access
+The Helm pipeline signs in to Azure as a CI/CD user-assigned managed identity, held in the variable solutionCicdUmi.
+• Planned roles for that identity: Azure Kubernetes Service Cluster User Role on the cluster, plus Azure Kubernetes Service RBAC Admin scoped to the FluidAI namespace.
+• The team’s AKS login template uses useFederatedToken: true, which needs a workload-identity token file. Only the AKS-hosted deploy-agent has one, so the cluster login cannot run on the VM pool.
+• The identity is requested through IAM; the dev identity comes first, then prod.
+• An identity attached directly to a VM agent is an alternative: the pipeline then logs in with the VM’s identity instead of a federated token.
+VM deploys (SSH)
+• The pipeline logs in to each VM as svc_agent_fluidai with an SSH key pair: the private key lives on the deploy agent in the agent user’s ~/.ssh, and the public key sits in /home/svc_agent_fluidai/.ssh/authorized_keys on the VM.
+• Key format used by the team: ssh-keygen -m PEM -t rsa -b 4096.
+• The VM’s host key (APP_SERVER_SSH_KNOWN_HOSTS) lets the pipeline confirm it is talking to the real VM; without a pinned value it falls back to ssh-keyscan, which does not verify identity.
+• Rootless Podman ties containers to the user who started them, so the pipeline can only manage containers that run under svc_agent_fluidai. That account needs loginctl enable-linger so its containers survive logout.
+VM deployments
+Both VMs run their services with rootless Podman and podman-compose; a deploy copies new compose files into the app folder and runs podman-compose up -d there.
+	Core DB VM	SIP VM
+Services	MongoDB, Postgres, database backup	LiveKit server, LiveKit SIP
+Compose source folder	database_docker_deployment_config/	livekit/
+Files deployed	docker-compose.yml, docker-compose-db-backup-cibc.yml, sync-certs.sh	docker-compose.yml, optionally livekit-server-config.yaml and livekit-sip-config.yaml
+Kept on the VM, never in the pipeline	.env (database credentials)	.env
+• Volume names follow the compose project (folder) name, so deploying in place keeps the data; changing the folder would start empty volumes.
+• up -d without --force-recreate restarts only containers whose definition changed, so unchanged databases keep running.
+• The pipeline keeps the last 5 sets of compose files in .releases/ in the app folder, so it can restore the previous files on a failed health check or on request. It does not back up database data.
+• Postgres runs as postgres:latest; pinning it to the running version avoids an unplanned major upgrade.
+• A comment in the Helm values refers to database-deploy-compose.yml, while the repo has docker-compose.yml; the live file name should be confirmed on the VM.
+• The notls compose file is obsolete.
+• SIP config files ship with LiveKit default credentials, which must be replaced before use.
+Networking
+The FluidAI VMs accept SSH only from the bastion subnet, so any pipeline agent that deploys to them needs its own TCP 22 rule.
+NSG rule (z-nsg-fluidai_main-dev-cae-network)	Priority	Source	Allows
+SSH from bastion	200	10.47.5.0/26	TCP 22 to the VMs
+DAT AKS to app ports	210	10.47.19.0/25	AKS pods to the VM service ports
+• The VM agent pool (10.47.11.11) is outside 10.47.5.0/26, so it needs a TCP 22 rule to 10.47.146.9 and 10.47.146.8, plus the hub firewall if traffic crosses VNets.
+• The ACR zcranansiacrnonpcacecn is firewalled: the portal’s repository list is blocked from user networks, and deploy-agent pods get EOF when pulling from it, while the VM pool reaches it.
+• The AKS API is private; it is reachable from inside the network (the shared workstation resolves it to 10.47.19.4), not from user laptops.
+• Quick port check from an agent: timeout 5 bash -c '</dev/tcp/<host>/22' && echo OPEN || echo BLOCKED.
+Observability
+The chart ships its own observability stack (Grafana, Loki, Tempo), switched on with enabledServices.observability: true in dev.
+• Pinned versions in the ACR: Grafana 10.4.0, Tempo 2.3.1.
+• A comment in the values file says the stack needs CREATE DATABASE privileges and infrastructure sign-off before it is turned on.
+• Platform logging target: Log Analytics plus Application Insights (prod workspace z-log-fluidai-prd-cac-gen).
+• INSTALLATION.md in the chart repo does not mention the observability templates; the templates themselves are the reliable source.
+Gotchas and security rules
+Gotchas
+• Manually triggered stages cannot have dependencies: use trigger: manual with dependsOn: [].
+• A pipeline artifact showing “0.0 MB” is rounding, not an empty artifact.
+• A placeholder agent pool name can make Azure DevOps reject the whole run before Build starts; use a real pool name as the placeholder.
+• Non-secret pipeline variables reach scripts automatically as environment variables ($(APP_SERVER_HOST) becomes $APP_SERVER_HOST); secrets must be mapped explicitly.
+• :latest and development-latest tags make deploys unrepeatable and rollbacks meaningless; pinned tags fix both.
+Security rules
+• Never paste registry passwords, tokens, PATs or SSH private keys into chat, Jira or source control; store them as locked variables or secure files.
+• Do not generate a second registry password without the FluidAI lead’s approval.
+• On the shared workstation: clone into your own folder, use read-only kubectl, never --admin, and clean up afterwards with rm -f ~/fluidai-kubeconfig; unset KUBECONFIG; az logout, deleting any clone or rendered values files.
+• Do not install the Network Watcher extension or run az aks install-cli on shared machines without approval.
+• The deploy SSH key is for svc_agent_fluidai only; if it is exposed, remove its line from authorized_keys and generate a new pair.
