@@ -1,0 +1,282 @@
+trigger: none
+
+resources:
+  repositories:
+  - repository: coredb
+    type: git
+    name: 'Data Engineering/fluidai-coredb-docker'
+    ref: refs/heads/main
+
+parameters:
+- name: environments
+  displayName: 'Environments (one deploy stage each)'
+  type: object
+  default:
+    - dev
+
+- name: manualTrigger
+  type: boolean
+  default: true
+
+- name: dryRun
+  displayName: 'Dry run (validate on the VM, change nothing)'
+  type: boolean
+  default: true
+
+- name: rollbackToPrevious
+  displayName: 'Roll back to the previous compose files instead of deploying'
+  type: boolean
+  default: false
+
+- name: syncCerts
+  displayName: 'Run sync-certs.sh before starting containers'
+  type: boolean
+  default: false
+
+variables:
+- name: composeSourceDir
+  value: database_docker_deployment_config
+- name: composeFile
+  value: docker-compose.yml
+- name: releaseFiles
+  value: 'docker-compose.yml docker-compose-db-backup-cibc.yml sync-certs.sh RELEASE'
+- name: composeCmd
+  value: podman-compose
+
+stages:
+- stage: Build
+  displayName: 'Validate and Package Core DB Compose'
+  variables:
+  - group: fluidai-shared
+  jobs:
+  - job: BuildCoreDb
+    displayName: 'Validate and Package Core DB Compose'
+    pool:
+      name: $(buildPool)
+    steps:
+    - checkout: coredb
+      path: coredb
+      displayName: 'Checkout fluidai-coredb-docker Repo'
+
+    - task: CmdLine@2
+      displayName: 'Report Image Versions'
+      inputs:
+        script: |
+          set -euo pipefail
+          cd "$(Pipeline.Workspace)/coredb/$(composeSourceDir)"
+          while read -r image; do
+            name="${image##*/}"
+            if [[ "$name" != *:* || "$name" == *:latest ]]; then
+              echo "##vso[task.logissue type=warning]Unpinned image: $image"
+            else
+              echo "Pinned: $image"
+            fi
+          done < <(grep -E '^\s*image:' "$(composeFile)" | sed -E 's/^\s*image:\s*//; s/["'"'"']//g')
+
+    - task: CmdLine@2
+      displayName: 'Stage Compose Files (no .env)'
+      inputs:
+        script: |
+          set -euo pipefail
+          src="$(Pipeline.Workspace)/coredb/$(composeSourceDir)"
+          out="$(Build.ArtifactStagingDirectory)/coredb"
+          mkdir -p "$out"
+          for f in $(releaseFiles); do
+            if [ -f "$src/$f" ]; then cp "$src/$f" "$out/"; fi
+          done
+          echo "$(Build.BuildNumber)" > "$out/RELEASE"
+          ls -la "$out"
+
+    - task: PublishPipelineArtifact@1
+      displayName: 'Publish Core DB Artifact'
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/coredb'
+        artifact: 'coredb'
+
+- ${{ each env in parameters.environments }}:
+  - stage: Deploy_${{ env }}_CoreDb
+    displayName: 'Deploy ${{ env }} Core DB for fluidai'
+    ${{ if eq(parameters.manualTrigger, true) }}:
+      trigger: manual
+      dependsOn: []
+    ${{ else }}:
+      dependsOn: Build
+      condition: succeeded('Build')
+    variables:
+    - group: fluidai-shared
+    - group: fluidai-${{ env }}
+    jobs:
+    - deployment: DeployCoreDb
+      displayName: 'Deploy Core DB to ${{ env }} VM'
+      environment: fluidai-coredb-${{ env }}
+      pool:
+        name: $(vmSshPool)
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - download: current
+              artifact: coredb
+              displayName: 'Download Core DB Artifact'
+
+            - task: CmdLine@2
+              displayName: 'Prepare SSH Known Hosts'
+              inputs:
+                script: |
+                  set -euo pipefail
+                  mkdir -p ~/.ssh
+                  chmod 700 ~/.ssh
+                  touch ~/.ssh/known_hosts
+                  if ssh-keygen -F "$APP_SERVER_HOST" -f ~/.ssh/known_hosts >/dev/null; then
+                    echo "Host $APP_SERVER_HOST is already in known_hosts."
+                  elif [ -n "${APP_SERVER_SSH_KNOWN_HOSTS:-}" ]; then
+                    printf '%s\n' "$APP_SERVER_SSH_KNOWN_HOSTS" >> ~/.ssh/known_hosts
+                    echo "Added pinned host key for $APP_SERVER_HOST."
+                  else
+                    echo "##vso[task.logissue type=warning]No pinned host key; trusting the key presented by $APP_SERVER_HOST."
+                    ssh-keyscan -H "$APP_SERVER_HOST" >> ~/.ssh/known_hosts
+                  fi
+                  ssh "$APP_SERVER_USER@$APP_SERVER_HOST" "whoami && podman --version && command -v $COMPOSE_CMD && test -d '$APP_SERVER_APP_DIRECTORY' && test -f '$APP_SERVER_APP_DIRECTORY/.env'"
+              env:
+                APP_SERVER_HOST: $(coreDbServerHost)
+                APP_SERVER_USER: $(vmServerUser)
+                APP_SERVER_APP_DIRECTORY: $(coreDbAppDirectory)
+                APP_SERVER_SSH_KNOWN_HOSTS: $(coreDbSshKnownHosts)
+                COMPOSE_CMD: $(composeCmd)
+
+            - ${{ if eq(parameters.rollbackToPrevious, false) }}:
+              - task: CmdLine@2
+                displayName: 'Copy Release to Staging on App Server'
+                inputs:
+                  script: |
+                    set -euo pipefail
+                    STAGING="$APP_SERVER_APP_DIRECTORY/.staging/$(Build.BuildNumber)"
+                    ssh "$APP_SERVER_USER@$APP_SERVER_HOST" "rm -rf '$STAGING' && mkdir -p '$STAGING'"
+                    scp -r "$(Pipeline.Workspace)/coredb/." "$APP_SERVER_USER@$APP_SERVER_HOST:$STAGING/"
+                env:
+                  APP_SERVER_HOST: $(coreDbServerHost)
+                  APP_SERVER_USER: $(vmServerUser)
+                  APP_SERVER_APP_DIRECTORY: $(coreDbAppDirectory)
+
+            - ${{ if and(eq(parameters.dryRun, true), eq(parameters.rollbackToPrevious, false)) }}:
+              - task: CmdLine@2
+                displayName: 'Dry Run: Validate and Show Changes'
+                inputs:
+                  script: |
+                    set -euo pipefail
+                    ssh "$APP_SERVER_USER@$APP_SERVER_HOST" \
+                      "bash -s -- '$APP_SERVER_APP_DIRECTORY' '$(Build.BuildNumber)' '$COMPOSE_FILE' '$COMPOSE_CMD'" <<'REMOTE'
+                    set -euo pipefail
+                    DIR="$1"; BUILD="$2"; FILE="$3"; COMPOSE="$4"
+                    STAGING="$DIR/.staging/$BUILD"
+                    cp "$DIR/.env" "$STAGING/.env"
+                    cd "$STAGING"
+                    $COMPOSE -f "$FILE" config >/dev/null
+                    echo "New compose file is valid against the VM's .env."
+                    for f in $(ls "$STAGING"); do
+                      [ "$f" = ".env" ] && continue
+                      echo "--- Changes to $f ---"
+                      diff -u "$DIR/$f" "$STAGING/$f" || true
+                    done
+                    rm -rf "$STAGING"
+                    REMOTE
+                env:
+                  APP_SERVER_HOST: $(coreDbServerHost)
+                  APP_SERVER_USER: $(vmServerUser)
+                  APP_SERVER_APP_DIRECTORY: $(coreDbAppDirectory)
+                  COMPOSE_FILE: $(composeFile)
+                  COMPOSE_CMD: $(composeCmd)
+
+            - ${{ if and(eq(parameters.dryRun, false), eq(parameters.rollbackToPrevious, false)) }}:
+              - task: CmdLine@2
+                displayName: 'Deploy with Podman and Health Check'
+                inputs:
+                  script: |
+                    set -euo pipefail
+                    ssh "$APP_SERVER_USER@$APP_SERVER_HOST" \
+                      "bash -s -- '$APP_SERVER_APP_DIRECTORY' '$(Build.BuildNumber)' '$COMPOSE_FILE' '$COMPOSE_CMD' '$SYNC_CERTS'" <<'REMOTE'
+                    set -euo pipefail
+                    DIR="$1"; BUILD="$2"; FILE="$3"; COMPOSE="$4"; SYNC="$5"
+                    STAGING="$DIR/.staging/$BUILD"
+                    cd "$DIR"
+
+                    health() {
+                      for i in $(seq 30); do
+                        ids=$($COMPOSE -f "$FILE" ps -q || true)
+                        if [ -z "$ids" ]; then sleep 10; continue; fi
+                        states=$(podman inspect --format '{{.Name}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' $ids)
+                        echo "$states"
+                        if ! echo "$states" | awk '{print $2, $3}' | grep -qvE '^running( healthy)?\s*$'; then return 0; fi
+                        sleep 10
+                      done
+                      return 1
+                    }
+
+                    echo '--- Containers before deployment ---'
+                    podman ps
+
+                    STAMP="$(date +%Y%m%d%H%M%S)-$BUILD"
+                    mkdir -p ".releases/$STAMP"
+                    for f in $(ls "$STAGING"); do
+                      if [ -f "$f" ]; then cp -p "$f" ".releases/$STAMP/"; fi
+                    done
+                    echo "$STAMP" > .releases/LAST
+                    cp "$STAGING"/* .
+                    rm -rf "$STAGING"
+                    ls -1dt .releases/*/ | tail -n +6 | xargs -r rm -rf
+
+                    if [ "$SYNC" = "True" ] && [ -f sync-certs.sh ]; then
+                      echo '--- Syncing certificates ---'
+                      bash ./sync-certs.sh
+                    fi
+
+                    echo '--- Pulling images and updating changed services ---'
+                    $COMPOSE -f "$FILE" pull
+                    $COMPOSE -f "$FILE" up -d
+
+                    if health; then
+                      echo '--- Containers after deployment ---'
+                      podman ps
+                      echo "Deploy succeeded."
+                      exit 0
+                    fi
+
+                    echo '--- Health check failed; restoring previous files ---' >&2
+                    $COMPOSE -f "$FILE" logs --tail=100 || true
+                    cp -p ".releases/$STAMP/"* .
+                    $COMPOSE -f "$FILE" up -d
+                    podman ps
+                    exit 1
+                    REMOTE
+                env:
+                  APP_SERVER_HOST: $(coreDbServerHost)
+                  APP_SERVER_USER: $(vmServerUser)
+                  APP_SERVER_APP_DIRECTORY: $(coreDbAppDirectory)
+                  COMPOSE_FILE: $(composeFile)
+                  COMPOSE_CMD: $(composeCmd)
+                  SYNC_CERTS: ${{ parameters.syncCerts }}
+
+            - ${{ if and(eq(parameters.dryRun, false), eq(parameters.rollbackToPrevious, true)) }}:
+              - task: CmdLine@2
+                displayName: 'Roll Back to Previous Files'
+                inputs:
+                  script: |
+                    set -euo pipefail
+                    ssh "$APP_SERVER_USER@$APP_SERVER_HOST" \
+                      "bash -s -- '$APP_SERVER_APP_DIRECTORY' '$COMPOSE_FILE' '$COMPOSE_CMD'" <<'REMOTE'
+                    set -euo pipefail
+                    DIR="$1"; FILE="$2"; COMPOSE="$3"
+                    cd "$DIR"
+                    test -f .releases/LAST || { echo "No previous release to roll back to" >&2; exit 1; }
+                    LAST="$(cat .releases/LAST)"
+                    cp -p ".releases/$LAST/"* .
+                    $COMPOSE -f "$FILE" up -d
+                    podman ps
+                    echo "Rolled back to $LAST."
+                    REMOTE
+                env:
+                  APP_SERVER_HOST: $(coreDbServerHost)
+                  APP_SERVER_USER: $(vmServerUser)
+                  APP_SERVER_APP_DIRECTORY: $(coreDbAppDirectory)
+                  COMPOSE_FILE: $(composeFile)
+                  COMPOSE_CMD: $(composeCmd)
