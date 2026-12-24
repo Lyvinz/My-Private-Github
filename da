@@ -34,36 +34,41 @@ parameters:
   default: false
 
 variables:
-- name: composeSourceDir
-  value: database_docker_deployment_config
-- name: composeFile
-  value: docker-compose.yml
-- name: releaseFiles
-  value: 'docker-compose.yml docker-compose-db-backup-cibc.yml sync-certs.sh RELEASE'
-- name: composeCmd
-  value: podman-compose
+  COMPOSE_SOURCE_DIR: database_docker_deployment_config
+  APP_COMPOSE_FILE: docker-compose.yml
+  APP_COMPOSE_CMD: podman-compose
+  RELEASE_FILES: 'docker-compose.yml docker-compose-db-backup-cibc.yml sync-certs.sh RELEASE'
 
 stages:
 - stage: Build
   displayName: 'Validate and Package Core DB Compose'
-  variables:
-  - group: fluidai-shared
   jobs:
   - job: BuildCoreDb
     displayName: 'Validate and Package Core DB Compose'
     pool:
-      name: $(buildPool)
+      name: nonp-dat-self-hosted-platform-shared
     steps:
     - checkout: coredb
       path: coredb
       displayName: 'Checkout fluidai-coredb-docker Repo'
 
     - task: CmdLine@2
+      displayName: 'Temp: SSH Reachability Check'
+      continueOnError: true
+      inputs:
+        script: |
+          echo "Agent user: $(whoami)"
+          echo "Agent host: $(hostname)"
+          for t in ssh scp ssh-keyscan; do command -v "$t" || echo "MISSING: $t"; done
+          ls -la ~/.ssh 2>/dev/null || echo "No ~/.ssh folder for this user"
+          timeout 5 bash -c '</dev/tcp/zvmdbyocdevcae.int100.cibcfcib.com/22' && echo "PORT 22 OPEN" || echo "PORT 22 BLOCKED"
+
+    - task: CmdLine@2
       displayName: 'Report Image Versions'
       inputs:
         script: |
           set -euo pipefail
-          cd "$(Pipeline.Workspace)/coredb/$(composeSourceDir)"
+          cd "$(Pipeline.Workspace)/coredb/$(COMPOSE_SOURCE_DIR)"
           while read -r image; do
             name="${image##*/}"
             if [[ "$name" != *:* || "$name" == *:latest ]]; then
@@ -71,17 +76,17 @@ stages:
             else
               echo "Pinned: $image"
             fi
-          done < <(grep -E '^\s*image:' "$(composeFile)" | sed -E 's/^\s*image:\s*//; s/["'"'"']//g')
+          done < <(grep -E '^\s*image:' "$(APP_COMPOSE_FILE)" | sed -E 's/^\s*image:\s*//; s/["'"'"']//g')
 
     - task: CmdLine@2
       displayName: 'Stage Compose Files (no .env)'
       inputs:
         script: |
           set -euo pipefail
-          src="$(Pipeline.Workspace)/coredb/$(composeSourceDir)"
+          src="$(Pipeline.Workspace)/coredb/$(COMPOSE_SOURCE_DIR)"
           out="$(Build.ArtifactStagingDirectory)/coredb"
           mkdir -p "$out"
-          for f in $(releaseFiles); do
+          for f in $(RELEASE_FILES); do
             if [ -f "$src/$f" ]; then cp "$src/$f" "$out/"; fi
           done
           echo "$(Build.BuildNumber)" > "$out/RELEASE"
@@ -103,14 +108,17 @@ stages:
       dependsOn: Build
       condition: succeeded('Build')
     variables:
-    - group: fluidai-shared
-    - group: fluidai-${{ env }}
+      ${{ if eq(env, 'dev') }}:
+        APP_SERVER_HOST: zvmdbyocdevcae.int100.cibcfcib.com
+        APP_SERVER_USER: svc_agent_fluidai
+        APP_SERVER_APP_DIRECTORY: tbc
+        APP_SERVER_SSH_KNOWN_HOSTS: tbc
     jobs:
     - deployment: DeployCoreDb
       displayName: 'Deploy Core DB to ${{ env }} VM'
       environment: fluidai-coredb-${{ env }}
       pool:
-        name: $(vmSshPool)
+        name: nonp-dat-self-hosted-platform-shared
       strategy:
         runOnce:
           deploy:
@@ -129,20 +137,14 @@ stages:
                   touch ~/.ssh/known_hosts
                   if ssh-keygen -F "$APP_SERVER_HOST" -f ~/.ssh/known_hosts >/dev/null; then
                     echo "Host $APP_SERVER_HOST is already in known_hosts."
-                  elif [ -n "${APP_SERVER_SSH_KNOWN_HOSTS:-}" ]; then
+                  elif [ -n "${APP_SERVER_SSH_KNOWN_HOSTS:-}" ] && [ "$APP_SERVER_SSH_KNOWN_HOSTS" != "tbc" ] && [[ "$APP_SERVER_SSH_KNOWN_HOSTS" != '$('* ]]; then
                     printf '%s\n' "$APP_SERVER_SSH_KNOWN_HOSTS" >> ~/.ssh/known_hosts
                     echo "Added pinned host key for $APP_SERVER_HOST."
                   else
                     echo "##vso[task.logissue type=warning]No pinned host key; trusting the key presented by $APP_SERVER_HOST."
                     ssh-keyscan -H "$APP_SERVER_HOST" >> ~/.ssh/known_hosts
                   fi
-                  ssh "$APP_SERVER_USER@$APP_SERVER_HOST" "whoami && podman --version && command -v $COMPOSE_CMD && test -d '$APP_SERVER_APP_DIRECTORY' && test -f '$APP_SERVER_APP_DIRECTORY/.env'"
-              env:
-                APP_SERVER_HOST: $(coreDbServerHost)
-                APP_SERVER_USER: $(vmServerUser)
-                APP_SERVER_APP_DIRECTORY: $(coreDbAppDirectory)
-                APP_SERVER_SSH_KNOWN_HOSTS: $(coreDbSshKnownHosts)
-                COMPOSE_CMD: $(composeCmd)
+                  ssh "$APP_SERVER_USER@$APP_SERVER_HOST" "whoami && podman --version && command -v $APP_COMPOSE_CMD && test -d '$APP_SERVER_APP_DIRECTORY' && test -f '$APP_SERVER_APP_DIRECTORY/.env'"
 
             - ${{ if eq(parameters.rollbackToPrevious, false) }}:
               - task: CmdLine@2
@@ -153,10 +155,6 @@ stages:
                     STAGING="$APP_SERVER_APP_DIRECTORY/.staging/$(Build.BuildNumber)"
                     ssh "$APP_SERVER_USER@$APP_SERVER_HOST" "rm -rf '$STAGING' && mkdir -p '$STAGING'"
                     scp -r "$(Pipeline.Workspace)/coredb/." "$APP_SERVER_USER@$APP_SERVER_HOST:$STAGING/"
-                env:
-                  APP_SERVER_HOST: $(coreDbServerHost)
-                  APP_SERVER_USER: $(vmServerUser)
-                  APP_SERVER_APP_DIRECTORY: $(coreDbAppDirectory)
 
             - ${{ if and(eq(parameters.dryRun, true), eq(parameters.rollbackToPrevious, false)) }}:
               - task: CmdLine@2
@@ -165,7 +163,7 @@ stages:
                   script: |
                     set -euo pipefail
                     ssh "$APP_SERVER_USER@$APP_SERVER_HOST" \
-                      "bash -s -- '$APP_SERVER_APP_DIRECTORY' '$(Build.BuildNumber)' '$COMPOSE_FILE' '$COMPOSE_CMD'" <<'REMOTE'
+                      "bash -s -- '$APP_SERVER_APP_DIRECTORY' '$(Build.BuildNumber)' '$APP_COMPOSE_FILE' '$APP_COMPOSE_CMD'" <<'REMOTE'
                     set -euo pipefail
                     DIR="$1"; BUILD="$2"; FILE="$3"; COMPOSE="$4"
                     STAGING="$DIR/.staging/$BUILD"
@@ -180,12 +178,6 @@ stages:
                     done
                     rm -rf "$STAGING"
                     REMOTE
-                env:
-                  APP_SERVER_HOST: $(coreDbServerHost)
-                  APP_SERVER_USER: $(vmServerUser)
-                  APP_SERVER_APP_DIRECTORY: $(coreDbAppDirectory)
-                  COMPOSE_FILE: $(composeFile)
-                  COMPOSE_CMD: $(composeCmd)
 
             - ${{ if and(eq(parameters.dryRun, false), eq(parameters.rollbackToPrevious, false)) }}:
               - task: CmdLine@2
@@ -194,7 +186,7 @@ stages:
                   script: |
                     set -euo pipefail
                     ssh "$APP_SERVER_USER@$APP_SERVER_HOST" \
-                      "bash -s -- '$APP_SERVER_APP_DIRECTORY' '$(Build.BuildNumber)' '$COMPOSE_FILE' '$COMPOSE_CMD' '$SYNC_CERTS'" <<'REMOTE'
+                      "bash -s -- '$APP_SERVER_APP_DIRECTORY' '$(Build.BuildNumber)' '$APP_COMPOSE_FILE' '$APP_COMPOSE_CMD' '$SYNC_CERTS'" <<'REMOTE'
                     set -euo pipefail
                     DIR="$1"; BUILD="$2"; FILE="$3"; COMPOSE="$4"; SYNC="$5"
                     STAGING="$DIR/.staging/$BUILD"
@@ -249,11 +241,6 @@ stages:
                     exit 1
                     REMOTE
                 env:
-                  APP_SERVER_HOST: $(coreDbServerHost)
-                  APP_SERVER_USER: $(vmServerUser)
-                  APP_SERVER_APP_DIRECTORY: $(coreDbAppDirectory)
-                  COMPOSE_FILE: $(composeFile)
-                  COMPOSE_CMD: $(composeCmd)
                   SYNC_CERTS: ${{ parameters.syncCerts }}
 
             - ${{ if and(eq(parameters.dryRun, false), eq(parameters.rollbackToPrevious, true)) }}:
@@ -263,7 +250,7 @@ stages:
                   script: |
                     set -euo pipefail
                     ssh "$APP_SERVER_USER@$APP_SERVER_HOST" \
-                      "bash -s -- '$APP_SERVER_APP_DIRECTORY' '$COMPOSE_FILE' '$COMPOSE_CMD'" <<'REMOTE'
+                      "bash -s -- '$APP_SERVER_APP_DIRECTORY' '$APP_COMPOSE_FILE' '$APP_COMPOSE_CMD'" <<'REMOTE'
                     set -euo pipefail
                     DIR="$1"; FILE="$2"; COMPOSE="$3"
                     cd "$DIR"
@@ -274,9 +261,3 @@ stages:
                     podman ps
                     echo "Rolled back to $LAST."
                     REMOTE
-                env:
-                  APP_SERVER_HOST: $(coreDbServerHost)
-                  APP_SERVER_USER: $(vmServerUser)
-                  APP_SERVER_APP_DIRECTORY: $(coreDbAppDirectory)
-                  COMPOSE_FILE: $(composeFile)
-                  COMPOSE_CMD: $(composeCmd)
